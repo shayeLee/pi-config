@@ -23,6 +23,22 @@
         "maxExposure": "direct"
       }
     },
+    "framelink-figma": {
+      "command": "volta",
+      "args": [
+        "run",
+        "--node",
+        "24.19.0",
+        "npx",
+        "-y",
+        "figma-developer-mcp",
+        "--stdio"
+      ],
+      "timeout": 60,
+      "env": {
+        "FIGMA_API_KEY": "${FIGMA_API_KEY}"
+      }
+    },
     "linear": {
       "url": "https://mcp.linear.app/mcp",
       "description": "Linear：每个用户用自己的 Linear 账号，只读。",
