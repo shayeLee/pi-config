@@ -24,6 +24,10 @@
         "FIGMA_API_KEY": "${FIGMA_API_KEY}"
       }
     },
+    "onev": {
+      "type": "http",
+      "url": "https://onev-ui.onemt.co/mcp"
+    },
     "linear": {
       "url": "https://mcp.linear.app/mcp",
       "description": "Linear：每个用户用自己的 Linear 账号，只读。",
