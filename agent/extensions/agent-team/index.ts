@@ -32,6 +32,7 @@ import {
 	type SessionEntry,
 	SettingsManager,
 	getAgentDir,
+	getPackageDir,
 	getMarkdownTheme,
 	loadProjectContextFiles,
 	withFileMutationQueue,
@@ -1169,7 +1170,7 @@ async function writePromptToTempFile(agentName: string, prompt: string): Promise
 }
 
 function getPiInvocation(args: string[]): { command: string; args: string[] } {
-	const electron = electronPiInvocation(args);
+	const electron = electronPiInvocation(args, getPackageDir);
 	if (electron) return electron;
 	const currentScript = process.argv[1];
 	const isBunVirtualScript = currentScript?.startsWith("/$bunfs/root/");
@@ -1896,7 +1897,8 @@ async function runSingleAgent(
 				resolve(claude ? (code ?? 1) : (code ?? 0));
 			});
 
-			proc.on("error", () => {
+			proc.on("error", (error) => {
+				currentResult.errorMessage = error.message;
 				resolve(1);
 			});
 		});
@@ -1906,6 +1908,11 @@ async function runSingleAgent(
 			currentResult.stopReason = "stopped";
 			currentResult.errorMessage = "Stopped by user";
 		}
+		return currentResult;
+	} catch (error) {
+		currentResult.exitCode = 1;
+		currentResult.stopReason = "error";
+		currentResult.errorMessage = error instanceof Error ? error.message : String(error);
 		return currentResult;
 	} finally {
 		settled = true;
