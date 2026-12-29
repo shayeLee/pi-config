@@ -4,6 +4,8 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import { fileURLToPath } from "node:url";
 import { subscriptionEnvironment } from "./claude-sdk/environment.mjs";
 
+export const CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+
 export type ClaudeRole = {
   backend?: string;
   model?: string;
@@ -77,7 +79,7 @@ export function loadClaudeWorker(home = homedir()) {
   if (value.model !== undefined && (typeof value.model !== "string" || !value.model.trim())) return fail("model must be a non-empty string");
   if (value.tools !== undefined && (!Array.isArray(value.tools) || value.tools.some((tool: unknown) => typeof tool !== "string" || !tool.trim()))) return fail("tools must be an array of tool names");
   if (value.permissionMode !== undefined && !["dontAsk", "acceptEdits", "plan"].includes(value.permissionMode)) return fail("permissionMode must be dontAsk, acceptEdits or plan");
-  if (value.effort !== undefined && !["low", "medium", "high", "xhigh", "max"].includes(value.effort)) return fail("effort must be low, medium, high, xhigh or max");
+  if (value.effort !== undefined && !CLAUDE_EFFORTS.includes(value.effort)) return fail("effort must be low, medium, high, xhigh or max");
   const promptPath = resolve(dirname(filePath), value.systemPrompt);
   let systemPrompt: string;
   try { systemPrompt = readFileSync(promptPath, "utf8"); }

@@ -169,7 +169,7 @@ const assistant = (text) => ({
 		role: "assistant",
 		content: [{ type: "text", text }],
 		usage: { input: 10, output: 5, cacheRead: 1, cacheWrite: 0, totalTokens: 15, cost: { total: 0.0001 } },
-		model: "fake/provider",
+		model: argValue("--model") ?? "fake/provider",
 		stopReason: "end",
 	},
 });

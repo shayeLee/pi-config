@@ -110,10 +110,11 @@ Task: <task>
 pi --mode json -p --no-session
 ```
 
-并根据角色配置追加：
+并根据角色配置和本次调用的覆盖值追加：
 
 ```text
 --model <model>
+--thinking <level>
 --tools <逗号分隔的工具名>
 --append-system-prompt <临时文件>
 ```
@@ -155,6 +156,18 @@ Pi JSON 模式按行输出事件。扩展解析每一行，并主要采集：
 
 ## 执行模式
 
+### 发现角色与选择模型
+
+`subagent({ "list": true })` 不启动子进程，不能与 `agent`、`task`、`tasks`、`model`、`thinking` 混用。返回：
+
+- `agents`：角色信息，以及已配置的 `model`、`thinkingLevel`（Claude 为 `claudeEffort`）。
+- `availableModels`：当前可用的 Pi 模型，按 `provider/id` 去重排序。宿主没有 `getAvailable` 时列出全部已注册模型。
+- `thinkingLevels`：`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。
+
+单任务和 `tasks` 的每一项都可独立指定 `model`、`thinking`，只影响该次运行。Pi 支持 `provider/id`、唯一的裸 ID 和 `provider/id:thinking`。显式 `thinking` 优先于本次模型的 `:thinking` 后缀。两者都未指定时，仅在未覆盖模型或覆盖后仍解析为原模型时沿用角色档位；切换模型时跳过角色档位。若仍未确定档位，则依次使用目标模型的 `modelThinkingLevels`、全局 `defaultThinkingLevel` 和内置默认值 `medium`，最后按目标模型能力调整。启动回执显示实际采用的配置。
+
+Claude 的 `model` 直接使用非空模型名，不查 Pi 模型列表；`thinking` 对应 effort，仅支持 `low`、`medium`、`high`、`xhigh`、`max`。无效覆盖会在启动前报错，不影响同批其他合法任务。
+
 ### Single
 
 输入：
@@ -175,8 +188,8 @@ Pi JSON 模式按行输出事件。扩展解析每一行，并主要采集：
 ```json
 {
   "tasks": [
-    { "agent": "worker", "task": "..." },
-    { "agent": "worker", "task": "..." }
+    { "agent": "worker", "task": "...", "model": "provider/id", "thinking": "high" },
+    { "agent": "worker", "task": "...", "thinking": "low" }
   ]
 }
 ```

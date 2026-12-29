@@ -6,6 +6,7 @@ Do the work yourself by default. A subagent starts cold: it re-reads context you
 - a broad search or long investigation would flood your context and you only need its conclusion.
 Size, multiple angles, or a request to be thorough are not by themselves reasons to delegate.
 For agent discovery, call `subagent` with `{"list": true, "agentScope": "both"}` and treat its returned list as authoritative; listing does not start any agent. Do not infer availability by scanning only Markdown directories. Pi agents load from `~/.pi/agent/agents` and the nearest project `.pi/agents`; project-level Pi agents override same-named user-level Pi agents in `both` scope.
+`subagent` accepts optional `model` and `thinking` overrides for a single task or each item in parallel `tasks`; `{"list": true, "agentScope": "both"}` also returns `availableModels`, `thinkingLevels`, and each role's defaults.
 `subagent` returns one `runId` per subagent and does not include the subagent's output. Collect results with `subagent_wait`: with no arguments it waits for every outstanding run, including all tasks of a parallel call, and explicit runIds wait for specific runs.
 `subagent_wait` blocks until those runs settle (or `timeoutMs` elapses), so it is the wrong tool for a quick look. Use `subagent_status` for a run's status and `subagent_logs` for what it has produced so far; both return immediately.
 
@@ -39,3 +40,12 @@ Do not repeat the prefix for commands invoked within scripts, such as `vue-cli-s
 In command chains, prefix each top-level command: `volta run yarn build && volta run yarn lint`.
 
 Always respond in Chinese unless the user explicitly requests another language.
+
+## Browser Verification (agent-browser)
+以下规则适用于配有 `agent-browser` 与常驻 Chrome（CDP `127.0.0.1:9222`）的 Linux 节点（Mac 节点浏览器操作按 `ego-browser` 规范执行）：
+- 日常页面/UI 验收默认使用独立无头实例（`agent-browser open ...`），避免多个会话或与用户操作互相干扰。
+- 本机另有常驻有头 Chrome（CDP `127.0.0.1:9222`，供用户通过 VNC 保留登录态与查看页面）。仅在需要复用已有登录态（如内网/SSO 页面）或用户明确要求在可视浏览器打开页面时，才连接 `--cdp 9222`。
+- 使用 `--cdp 9222` 时必须遵守：
+  1. 务必指定独立 `--session <name>`（不要省略 `--session` 占用 `default`）；
+  2. 先新建标签页（`agent-browser --session <name> --cdp 9222 tab new`）再打开目标 URL，不要改动或关闭用户已有的标签页，也不要修改主窗口尺寸；
+  3. 仅可在确认无用时关闭自己新建的标签页，最后执行 `agent-browser --session <name> close` 断开会话。

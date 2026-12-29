@@ -152,7 +152,7 @@ function createMockExtensionApi() {
 			sentUserMessages.push({ content: message.content, customType: message.customType, display: message.display, options });
 		},
 	};
-	return { api, handlers, tools, commands, shortcuts, sentUserMessages };
+	return { api, handlers, tools, commands, shortcuts, sentUserMessages, appendedEntries };
 }
 
 async function main() {
@@ -184,11 +184,17 @@ async function main() {
 	// need it.
 	const fakeTheme = new Proxy({}, { get: () => (...args) => String(args[args.length - 1] ?? "") });
 	const savedEnv = {
+		HOME: process.env.HOME,
+		PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
 		PATH: process.env.PATH,
 		FAKE_PI_LOG: process.env.FAKE_PI_LOG,
 	};
 	process.env.PATH = binDir + path.delimiter + (process.env.PATH ?? "");
 	process.env.FAKE_PI_LOG = logPath;
+	process.env.HOME = tmpRoot;
+	const agentDir = path.join(tmpRoot, ".pi", "agent");
+	process.env.PI_CODING_AGENT_DIR = agentDir;
+	fs.mkdirSync(agentDir, { recursive: true });
 
 	try {
 		// --- load the real extension with a mock ExtensionAPI ------------------
@@ -197,7 +203,7 @@ async function main() {
 			console.error(`Extension ${EXTENSION_ENTRY} did not export a factory function`);
 			process.exit(1);
 		}
-		const { api, handlers, tools, commands, shortcuts, sentUserMessages } = createMockExtensionApi();
+		const { api, handlers, tools, commands, shortcuts, sentUserMessages, appendedEntries } = createMockExtensionApi();
 		await factory(api);
 
 		const subagent = tools.get("subagent");
@@ -1405,9 +1411,109 @@ async function main() {
 			const steerUnknown = await callTool(steerTool, { runId: "nope", message: "x" });
 			check("steering an unknown run is rejected", steerUnknown.isError === true);
 		}
+
+		console.log("\n[11] per-run model and thinking overrides");
+		const base = ctx.modelRegistry.getAll()[0];
+		const alt = { provider: "other", id: "alt", reasoning: true };
+		const plain = { provider: "other", id: "plain", reasoning: false };
+		const locked = { provider: "other", id: "locked", reasoning: true };
+		ctx.modelRegistry = {
+			getAll: () => [base, alt, plain, locked],
+			getAvailable: async () => [plain, alt, base, alt],
+		};
+		fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({ modelThinkingLevels: { "other/alt": "low" } }));
+		fs.writeFileSync(path.join(agentsDir, "pinned.md"), AGENT_CONFIG.replace("name: worker", "name: pinned\nthinking: high"));
+		const claudeDir = path.join(agentDir, "claude-agents");
+		fs.mkdirSync(claudeDir);
+		fs.writeFileSync(path.join(claudeDir, "prompt.md"), "Test worker");
+		fs.writeFileSync(path.join(claudeDir, "claude-worker.json"), JSON.stringify({
+			name: "claude-worker", description: "Test", systemPrompt: "prompt.md", model: "sonnet", effort: "low",
+		}));
+		const list = JSON.parse((await callTool(subagent, { list: true })).content[0].text);
+		const pinned = list.agents.find(a => a.name === "pinned");
+		const claude = list.agents.find(a => a.name === "claude-worker");
+		check("list exposes role defaults only", pinned?.model === "fake/provider" && pinned.thinkingLevel === "high" &&
+			!("thinkingLevel" in list.agents.find(a => a.name === "worker")) && claude?.model === "sonnet" && claude.claudeEffort === "low");
+		check("list filters, sorts and deduplicates", list.availableModels.join() === "fake/provider,other/alt,other/plain");
+		check("list exposes thinking levels", list.thinkingLevels.join() === "off,minimal,low,medium,high,xhigh,max");
+		for (const extra of [{ model: "alt" }, { thinking: "low" }]) {
+			check("list rejects " + Object.keys(extra), (await callTool(subagent, { list: true, ...extra })).isError);
+		}
+		const starts = () => appendedEntries.filter(e => e.data.kind === "start").map(e => e.data.payload);
+		const readCalls = () => fs.readFileSync(logPath, "utf8").trim().split("\n").map(line => JSON.parse(line));
+		const verify = (result, task, model, thinking) => {
+			const argv = readCalls().find(c => c.task === task)?.argv ?? [];
+			const flag = key => argv.includes(key) && argv[argv.indexOf(key) + 1];
+			check(`${task}: child flags`, flag("--model") === model && flag("--thinking") === thinking, argv);
+			const start = starts().find(s => s.task === task);
+			check(`${task}: transcript start`, start?.model === model && start.thinkingLevel === thinking, start);
+			const end = result.details.results.find(r => r.task === task);
+			check(`${task}: collected result`, end?.model === model && end.thinkingLevel === thinking, end);
+		};
+		const single = { agent: "worker", task: "explicit", model: " OTHER/alt:low ", thinking: "high" };
+		const renderCall = args => subagent.renderCall(args, fakeTheme, {}).render(160).join("\n");
+		check("single call displays requested thinking", renderCall(single).includes("thinking:high"));
+		verify(await run(single), "explicit", "other/alt", "high");
+		verify(await run({ agent: "worker", task: "model-only", model: "plain" }), "model-only", "other/plain", "off");
+		verify(await run({ agent: "worker", task: "original" }), "original", "fake/provider", "high");
+		verify(await run({ agent: "pinned", task: "switch-model", model: "other/alt" }), "switch-model", "other/alt", "low");
+		// Allow medium so clamping alone cannot make the same-model test pass.
+		base.thinkingLevelMap.medium = "medium";
+		verify(await run({ agent: "pinned", task: "same-model", model: "PROVIDER" }), "same-model", "fake/provider", "high");
+		base.thinkingLevelMap.medium = null;
+		const before = starts().length;
+		for (const extra of [{ model: " " }, { model: "missing" }, { model: "locked" }, { thinking: "bogus" },
+			{ agent: "claude-worker", thinking: "minimal" }, { agent: "claude-worker", thinking: "off" }, { agent: "claude-worker", model: " " }]) {
+			const rejected = await callTool(subagent, { agent: "worker", task: "invalid", ...extra });
+			check(`reject ${JSON.stringify(extra)}`, rejected.isError && /list: true|Claude thinking/.test(rejected.content[0].text));
+		}
+		check("rejected tasks never registered", starts().length === before);
+		ctx.modelRegistry.getAvailable = () => [alt, base, plain];
+		const batch = { tasks: [
+			{ agent: "worker", task: "invalid", model: "locked" },
+			{ agent: "worker", task: "default-level", model: "alt" },
+			{ agent: "worker", task: "invalid", thinking: "bad" },
+			{ agent: "worker", task: "clamped", model: "plain", thinking: "max" },
+			{ agent: "pinned", task: "suffix", model: "other/alt:medium" },
+			{ agent: "worker", task: "thinking-only", thinking: "off" },
+		] };
+		check("parallel call displays per-task overrides", renderCall(batch).includes("model:plain thinking:max"));
+		const receipt = await callTool(subagent, batch);
+		check("partial launch shows failures and effective overrides", receipt.details.liveRunIds.length === 4 &&
+			receipt.content[0].text.includes("2 task(s) failed") && receipt.content[0].text.includes("model:other/plain thinking:off"));
+		const collected = await callTool(waitTool, { runIds: receipt.details.liveRunIds });
+		verify(collected, "default-level", "other/alt", "low");
+		verify(collected, "clamped", "other/plain", "off");
+		verify(collected, "suffix", "other/alt", "medium");
+		verify(collected, "thinking-only", "fake/provider", "high");
+		check("invalid items did not spawn", !readCalls().some(c => c.task === "invalid") && starts().length === before + 4);
+		ctx.modelRegistry.getAvailable = () => [];
+		check("an empty available list does not fall back to getAll", (await callTool(subagent, single)).isError);
+		delete ctx.modelRegistry.getAvailable;
+		check("getAll fallback", (await callTool(subagent, { list: true })).details.availableModels.includes("other/locked"));
+
+		// Use a disposable copy so a valid Claude call tests the worker stdin without loading the SDK.
+		const copy = path.join(tmpRoot, "extension");
+		fs.mkdirSync(path.join(copy, "claude-sdk"), { recursive: true });
+		for (const file of [...fs.readdirSync(EXTENSION_DIR).filter(f => f.endsWith(".ts")), "claude-sdk/environment.mjs"]) {
+			fs.copyFileSync(path.join(EXTENSION_DIR, file), path.join(copy, file));
+		}
+		fs.writeFileSync(path.join(copy, "claude-sdk/worker.mjs"), `
+			import fs from 'node:fs';
+			fs.writeFileSync('input.json', fs.readFileSync(0));
+			console.log(JSON.stringify({ type: 'claude_run_result', status: 'completed' }));
+		`);
+		const mock = createMockExtensionApi();
+		await (await jiti.import(path.join(copy, "index.ts"), { default: true }))(mock.api);
+		const launched = await callTool(mock.tools.get("subagent"), { agent: "claude-worker", task: "claude", model: " opus ", thinking: "max" });
+		await callTool(mock.tools.get("subagent_wait"), { runIds: launched.details.liveRunIds });
+		const input = JSON.parse(fs.readFileSync(path.join(projectDir, "input.json"), "utf8"));
+		check("Claude worker receives model and effort", input.model === "opus" && input.effort === "max");
 	} finally {
-		process.env.PATH = savedEnv.PATH ?? "";
-		process.env.FAKE_PI_LOG = savedEnv.FAKE_PI_LOG ?? "";
+		for (const [key, value] of Object.entries(savedEnv)) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
 		fs.rmSync(tmpRoot, { recursive: true, force: true });
 	}
 

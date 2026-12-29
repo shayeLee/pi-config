@@ -45,7 +45,7 @@ import { FleetStore, RevisionCache, liveRowRevisionKey, type FleetRun, type Flee
 import { FleetWidget, showFleetOverlay } from "./fleet-view.ts";
 import { FleetWebServer } from "./fleet-web.ts";
 import { TranscriptJournal } from "./transcript.ts";
-import { agentBackend, claudeInvocation } from "./claude-backend.ts";
+import { agentBackend, CLAUDE_EFFORTS, claudeInvocation } from "./claude-backend.ts";
 import { electronPiInvocation } from "./electron-invocation.ts";
 
 const MAX_PARALLEL_TASKS = 8;
@@ -1188,7 +1188,14 @@ function getPiInvocation(args: string[]): { command: string; args: string[] } {
 	return { command: "pi", args };
 }
 
-const VALID_THINKING_LEVELS = new Set<ModelThinkingLevel>(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+const VALID_THINKING_LEVELS = new Set<string>(THINKING_LEVELS);
+type RunOverrides = { model?: string; thinking?: string };
+
+function formatOverrides({ model, thinking }: RunOverrides): string {
+	const parts = [model && `model:${model}`, thinking && `thinking:${thinking}`].filter(Boolean);
+	return parts.length ? ` [${parts.join(" ")}]` : "";
+}
 
 /**
  * Start a subagent as a tracked background run.
@@ -1319,12 +1326,13 @@ async function sendControlCommand(
 	});
 }
 
+const modelKey = (model: Model<any>) => `${model.provider}/${model.id}`;
+
 /** Resolve an exact agent model reference, preserving Pi's full-ID-first semantics. */
-function resolveAgentModel(modelRef: string, modelRegistry: ModelRegistry): { model: Model<any>; thinkingLevel?: ModelThinkingLevel } | undefined {
-	const models = modelRegistry.getAll();
+function resolveAgentModel(modelRef: string, models: Model<any>[]): { model: Model<any>; thinkingLevel?: ModelThinkingLevel } | undefined {
 	const findExact = (reference: string): Model<any> | undefined => {
 		const normalized = reference.toLowerCase();
-		const canonical = models.filter((model) => `${model.provider}/${model.id}`.toLowerCase() === normalized);
+		const canonical = models.filter((model) => modelKey(model).toLowerCase() === normalized);
 		if (canonical.length === 1) return canonical[0];
 		if (canonical.length > 1) return undefined;
 		const bare = models.filter((model) => model.id.toLowerCase() === normalized);
@@ -1344,18 +1352,64 @@ function resolveAgentModel(modelRef: string, modelRegistry: ModelRegistry): { mo
 
 /** Mirror Pi's child-session startup resolution for unpinned agents. */
 function resolveAgentThinkingLevel(
-	agent: AgentConfig,
-	modelRegistry: ModelRegistry,
+	level: string | undefined,
+	resolved: ReturnType<typeof resolveAgentModel>,
 	settings: SettingsManager,
 ): string | undefined {
-	const explicit = VALID_THINKING_LEVELS.has(agent.thinkingLevel as ModelThinkingLevel)
-		? (agent.thinkingLevel as ModelThinkingLevel)
-		: undefined;
-	if (!agent.model) return explicit;
-	const resolved = resolveAgentModel(agent.model, modelRegistry);
+	const explicit = level && VALID_THINKING_LEVELS.has(level) ? level as ModelThinkingLevel : undefined;
 	if (!resolved) return explicit;
 	const requested = explicit ?? resolved.thinkingLevel ?? settings.getModelThinkingLevel(resolved.model.provider, resolved.model.id) ?? settings.getDefaultThinkingLevel() ?? DEFAULT_THINKING_LEVEL;
 	return clampThinkingLevel(resolved.model, requested);
+}
+
+async function resolveRunAgent(
+	config: AgentConfig,
+	overrides: RunOverrides,
+	registry: ModelRegistry | undefined,
+	cwd: string,
+	projectTrusted: boolean | undefined,
+): Promise<AgentConfig> {
+	const { model, thinking } = overrides;
+	const agent = { ...config };
+	const hint = "Use { list: true } to see available models and thinking levels.";
+	if (model !== undefined) {
+		if (typeof model !== "string" || !model.trim()) throw new Error(`model must be a non-empty string. ${hint}`);
+		agent.model = model.trim();
+	}
+	if (agent.backend === "claude") {
+		if (thinking !== undefined) {
+			if (!CLAUDE_EFFORTS.includes(thinking)) throw new Error(`Claude thinking must be one of: ${CLAUDE_EFFORTS.join(", ")}.`);
+			agent.claudeEffort = thinking;
+		}
+		return agent;
+	}
+	if (thinking !== undefined) {
+		if (!VALID_THINKING_LEVELS.has(thinking)) throw new Error(`Invalid thinking level: ${thinking}. ${hint}`);
+		agent.thinkingLevel = thinking;
+	}
+	if (!registry) return agent;
+
+	const settings = SettingsManager.create(cwd, getAgentDir(), { projectTrusted });
+	// Resolve against the full catalog first: credentials must not disambiguate a bare ID.
+	const available = model !== undefined ? await registry.getAvailable?.() : undefined;
+	const models = registry.getAll?.() ?? available ?? [];
+	let ref = agent.model;
+	if (!ref && thinking !== undefined && settings.getDefaultProvider() && settings.getDefaultModel()) {
+		ref = `${settings.getDefaultProvider()}/${settings.getDefaultModel()}`;
+	}
+	const resolved = ref ? resolveAgentModel(ref, models) : undefined;
+	if (model !== undefined) {
+		if (!resolved) throw new Error(`Unknown or ambiguous model: ${ref}. ${hint}`);
+		agent.model = modelKey(resolved.model);
+		if (available && !available.some(m => modelKey(m) === agent.model)) {
+			throw new Error(`Model ${agent.model} is unavailable. ${hint}`);
+		}
+		const original = config.model ? resolveAgentModel(config.model, models) : undefined;
+		const sameModel = original && modelKey(original.model) === agent.model;
+		agent.thinkingLevel = thinking ?? resolved.thinkingLevel ?? (sameModel ? config.thinkingLevel : undefined);
+	}
+	agent.thinkingLevel = resolveAgentThinkingLevel(agent.thinkingLevel, resolved, settings);
+	return agent;
 }
 
 type OnUpdateCallback = (partial: AgentToolResult<SubagentDetails>) => void;
@@ -1386,7 +1440,7 @@ async function runSingleAgent(
 	mode: "single" | "parallel",
 	agentName: string,
 	task: string,
-	cwd: string | undefined,
+	overrides: RunOverrides & { cwd?: string },
 	makeDetails: (results: SingleResult[]) => SubagentDetails,
 	fleetStore: FleetStore,
 	modelRegistry: ModelRegistry | undefined,
@@ -1423,17 +1477,9 @@ async function runSingleAgent(
 		};
 	}
 
+	const { cwd } = overrides;
 	const backend = agentBackend(configuredAgent);
-	const agent = backend === "pi" && modelRegistry
-		? {
-				...configuredAgent,
-				thinkingLevel: resolveAgentThinkingLevel(
-					configuredAgent,
-					modelRegistry,
-					SettingsManager.create(cwd ?? defaultCwd, getAgentDir(), { projectTrusted }),
-				),
-			}
-		: configuredAgent;
+	const agent = await resolveRunAgent(configuredAgent, overrides, modelRegistry, cwd ?? defaultCwd, projectTrusted);
 
 	const args: string[] = ["--mode", "json", "-p", "--no-session"];
 	if (agent.model) args.push("--model", agent.model);
@@ -1952,7 +1998,11 @@ async function runSingleAgent(
 	}
 }
 
+const ModelOverride = Type.Optional(Type.String({ description: "Run only: provider/id[:thinking], unique model id, or Claude model" }));
 const TaskItem = Type.Object({
+	model: ModelOverride,
+	// Pi validates the entire array before execute; reject bad levels per task instead.
+	thinking: Type.Optional(Type.String({ description: `Run only: ${THINKING_LEVELS.join(", ")}` })),
 	agent: Type.String({ description: "Name of the agent to invoke" }),
 	task: Type.String({ description: "Task to delegate to the agent" }),
 	cwd: Type.Optional(Type.String({ description: "Working directory for the agent process" })),
@@ -1964,10 +2014,12 @@ const AgentScopeSchema = StringEnum(["user", "project", "both"] as const, {
 });
 
 const SubagentParams = Type.Object({
+	model: ModelOverride,
+	thinking: Type.Optional(StringEnum(THINKING_LEVELS)),
 	list: Type.Optional(Type.Boolean({ description: "List available agent configurations without starting any subprocess; do not combine with task arguments" })),
 	agent: Type.Optional(Type.String({ description: "Name of the agent to invoke (for single mode)" })),
 	task: Type.Optional(Type.String({ description: "Task to delegate (for single mode)" })),
-	tasks: Type.Optional(Type.Array(TaskItem, { description: "Array of {agent, task} for parallel execution" })),
+	tasks: Type.Optional(Type.Array(TaskItem, { description: "Array of {agent, task, model?, thinking?} for parallel execution" })),
 	agentScope: Type.Optional(AgentScopeSchema),
 	cwd: Type.Optional(Type.String({ description: "Working directory for the agent process (single mode)" })),
 });
@@ -2158,6 +2210,7 @@ export default function (pi: ExtensionAPI) {
 		description: [
 			"Delegate tasks to specialized subagents with isolated context.",
 			'To discover available agents, call with {list: true, agentScope: "both"}; do not infer availability by scanning only Markdown directories.',
+			"{list: true} returns role defaults, availableModels (Pi), and thinkingLevels. Override model and/or thinking per single call or tasks item. Explicit thinking beats a model suffix. Claude accepts low through max only.",
 			"Claude worker configuration is loaded separately from ~/.pi/agent/claude-agents/claude-worker.json and included in user/both scope.",
 			"Modes: single (agent + task), parallel (tasks array). Each returns one runId immediately;",
 			"the subagent's output is not included.",
@@ -2185,15 +2238,31 @@ export default function (pi: ExtensionAPI) {
 			const agents = discovery.agents;
 
 			if (params.list) {
-				if (params.agent !== undefined || params.task !== undefined || params.tasks !== undefined) {
+				if (params.agent !== undefined || params.task !== undefined || params.tasks !== undefined || params.model !== undefined || params.thinking !== undefined) {
 					return { content: [{type: "text", text: "List mode cannot be combined with task arguments."}], isError: true };
 				}
-				const listed = agents.map(a => ({name: a.name, description: a.description, backend: a.backend ?? "pi", source: a.source, filePath: a.filePath,
-					...(a.configError ? { available: false } : {})}));
-				const payload = discovery.diagnostics.length ? { agents: listed, diagnostics: discovery.diagnostics } : { agents: listed };
-				return { content: [{type: "text", text: JSON.stringify(payload, null, 2)}], details: payload };
+				const models = (await ctx.modelRegistry?.getAvailable?.()) ?? ctx.modelRegistry?.getAll?.() ?? [];
+				const listed = agents.map(a => ({
+					name: a.name, description: a.description, backend: a.backend ?? "pi", source: a.source, filePath: a.filePath,
+					...(a.model && { model: a.model }),
+					...(a.thinkingLevel && { thinkingLevel: a.thinkingLevel }),
+					...(a.claudeEffort && { claudeEffort: a.claudeEffort }),
+					...(a.configError ? { available: false } : {}),
+				}));
+				const payload = {
+					agents: listed,
+					availableModels: [...new Set(models.map(modelKey))].sort(),
+					thinkingLevels: THINKING_LEVELS,
+					...(discovery.diagnostics.length ? { diagnostics: discovery.diagnostics } : {}),
+				};
+				return { content: [{type: "text", text: JSON.stringify(payload)}], details: payload };
 			}
 
+			const launchInfo = (id: string, overrides: RunOverrides) => {
+				if (overrides.model === undefined && overrides.thinking === undefined) return "";
+				const run = fleetStore.list().find(r => r.id === id);
+				return run ? formatOverrides({ model: run.model, thinking: run.thinkingLevel }) : formatOverrides(overrides);
+			};
 			const hasTasks = (params.tasks?.length ?? 0) > 0;
 			const hasSingle = Boolean(params.agent && params.task);
 			const modeCount = Number(hasTasks) + Number(hasSingle);
@@ -2236,7 +2305,7 @@ export default function (pi: ExtensionAPI) {
 				// run, so the caller can supervise or stop tasks individually. All tasks
 				// are started immediately; concurrency is bounded by the OS and by the
 				// caller's own judgement rather than by a hidden semaphore.
-				const started: BackgroundRunRecord<SingleResult>[] = [];
+				const started: { runId: string; label: string }[] = [];
 				const failed: string[] = [];
 				for (const t of params.tasks) {
 					const { record, failure } = await startBackgroundRun(
@@ -2248,8 +2317,8 @@ export default function (pi: ExtensionAPI) {
 								"parallel",
 								t.agent,
 								t.task,
-								t.cwd,
-									makeDetails("parallel"),
+								t,
+								makeDetails("parallel"),
 								fleetStore,
 								ctx.modelRegistry,
 								ctx.isProjectTrusted?.(),
@@ -2266,7 +2335,7 @@ export default function (pi: ExtensionAPI) {
 							if (!shuttingDown && (ctx.isIdle?.() ?? false)) reportUncollectedResults();
 						},
 					);
-					if (record) started.push(record);
+					if (record) started.push({ runId: record.runId, label: record.agent + launchInfo(record.runId, t) });
 					else failed.push(`  ${t.agent}: ${failure}`);
 				}
 				const failedListing = failed.length > 0 ? `\n\n${failed.length} task(s) failed to start:\n${failed.join("\n")}` : "";
@@ -2281,7 +2350,7 @@ export default function (pi: ExtensionAPI) {
 					};
 				}
 
-				const listing = started.map((r) => `  runId: ${r.runId} — ${r.agent}`).join("\n");
+				const listing = started.map((r) => `  runId: ${r.runId} — ${r.label}`).join("\n");
 				return {
 					content: [
 						{
@@ -2308,7 +2377,7 @@ export default function (pi: ExtensionAPI) {
 							"single",
 							params.agent as string,
 							params.task as string,
-							params.cwd,
+							params,
 							makeDetails("single"),
 							fleetStore,
 							ctx.modelRegistry,
@@ -2340,7 +2409,7 @@ export default function (pi: ExtensionAPI) {
 						{
 							type: "text",
 							text:
-								`Background subagent started (runId: ${record.runId}, agent: ${params.agent}). ` +
+								`Background subagent started (runId: ${record.runId}, agent: ${params.agent})${launchInfo(record.runId, params)}. ` +
 								"Call subagent_wait to collect its result, or subagent_status / subagent_logs / subagent_steer / subagent_stop to supervise it. " +
 								"Do not finish the turn before collecting a result you depend on.",
 						},
@@ -2365,7 +2434,7 @@ export default function (pi: ExtensionAPI) {
 					theme.fg("accent", `parallel (${args.tasks.length} tasks)`) +
 					theme.fg("muted", ` [${scope}]`);
 				for (const t of args.tasks) {
-					text += `\n  ${theme.fg("accent", t.agent)}${theme.fg("dim", ` ${t.task}`)}`;
+					text += `\n  ${theme.fg("accent", t.agent)}${theme.fg("dim", `${formatOverrides(t)} ${t.task}`)}`;
 				}
 				return new OpencodeToolShell(
 					new Text(text, 0, 0),
@@ -2377,7 +2446,7 @@ export default function (pi: ExtensionAPI) {
 			const task = args.task || "...";
 			let text =
 				theme.fg("toolTitle", theme.bold("subagent ")) +
-				theme.fg("accent", agentName) +
+				theme.fg("accent", agentName + formatOverrides(args)) +
 				theme.fg("muted", ` [${scope}]`);
 			text += `\n  ${theme.fg("dim", task)}`;
 			return new OpencodeToolShell(
